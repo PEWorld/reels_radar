@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import time
 from http.cookies import CookieError, SimpleCookie
 from http.client import HTTPException, HTTPSConnection
@@ -20,7 +21,14 @@ STARTER_ACCOUNTS = (
 )
 PREFIX = "reels-radar:v1"
 SETTINGS_KEY = PREFIX + ":settings"
+PROFILES_KEY = PREFIX + ":profiles"
+PROFILES = {"max": "Max", "dasha": "Dasha"}
+COOKIE_ATTRIBUTES = "; Path=/api/radar; Secure; HttpOnly; SameSite=Strict"
+LOGIN_WINDOW = 600
+LOGIN_ATTEMPTS = 10
+PASSWORD_ROUNDS = 600_000
 DAY = 86400
+SESSION_TTL = 90 * DAY
 REELS_PER_ACCOUNT = 10
 REEL_HISTORY_LIMIT = 45
 MEDIAN_WINDOW = 30
@@ -77,10 +85,16 @@ def redis(*args):
     return payload["result"]
 
 
-def configuration():
-    raw = redis("GET", SETTINGS_KEY)
+def settings_key(profile):
+    return SETTINGS_KEY if profile == "max" else SETTINGS_KEY + ":" + profile
+
+
+def configuration(profile):
+    raw = redis("GET", settings_key(profile))
     if raw is not None:
         return json.loads(raw), raw
+    if profile != "max":
+        return {"catalogs": {}, "accounts": {}}, None
     pairs = redis("HGETALL", PREFIX + ":accounts") or []
     handles = dict.fromkeys((*STARTER_ACCOUNTS, *pairs[::2]))
     return {
@@ -150,16 +164,16 @@ def edit_configuration(config, body):
     return {"handle": name, "catalog": catalog_id}
 
 
-def update_configuration(body):
+def update_configuration(profile, body):
     for _ in range(3):
-        config, previous = configuration()
+        config, previous = configuration(profile)
         result = edit_configuration(config, body)
         if redis(
             "EVAL",
             "local current = redis.call('GET', KEYS[1]); "
             "if (current or '') ~= ARGV[1] then return 0 end; "
             "redis.call('SET', KEYS[1], ARGV[2]); return 1",
-            1, SETTINGS_KEY, previous or "", json.dumps(config, ensure_ascii=False),
+            1, settings_key(profile), previous or "", json.dumps(config, ensure_ascii=False),
         ):
             return result
     raise SettingsError("settings_conflict", 409)
@@ -277,8 +291,8 @@ def author_summary(ordered):
     }
 
 
-def feed():
-    config, _ = configuration()
+def feed(profile):
+    config, _ = configuration(profile)
     snapshots = saved()
     profiles, reels = [], []
     for name, settings in config["accounts"].items():
@@ -290,10 +304,12 @@ def feed():
         ))
         reels.extend(ordered[:REELS_PER_ACCOUNT])
     catalogs = [dict(id=key, name=name) for key, name in config["catalogs"].items()]
-    return dict(accounts=profiles, catalogs=catalogs, reels=reels)
+    return dict(profile=PROFILES[profile], accounts=profiles, catalogs=catalogs, reels=reels)
 
 
 def sync(watchlist):
+    if not watchlist:
+        return {"updated": [], "failed": [], "pending": 0}, 200
     lock = PREFIX + ":sync"
     nonce = uuid4().hex
     if not redis("SET", lock, nonce, "NX", "EX", 200):
@@ -335,12 +351,33 @@ def sync(watchlist):
         redis("EVAL", "if redis.call('GET',KEYS[1])==ARGV[1] then return redis.call('DEL',KEYS[1]) end", 1, lock, nonce)
 
 
-def shared_secret():
-    return os.environ.get("RADAR_PASSWORD", "")
+def credentials():
+    raw = redis("GET", PROFILES_KEY)
+    return json.loads(raw) if raw else None
 
 
-def signature(expiry):
-    return hmac.new(shared_secret().encode(), f"radar:{expiry}".encode(), hashlib.sha256).hexdigest()
+def password_digest(password, salt):
+    return hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), PASSWORD_ROUNDS).hex()
+
+
+def configure_profiles(passwords):
+    if (not isinstance(passwords, dict) or set(passwords) != PROFILES.keys()
+            or any(not isinstance(value, str) or not 4 <= len(value) <= 128 for value in passwords.values())):
+        raise SettingsError("invalid_profile_passwords")
+    users = {}
+    for profile, password in passwords.items():
+        salt = secrets.token_hex(16)
+        users[profile] = {"salt": salt, "digest": password_digest(password, salt)}
+    if not redis("SET", PROFILES_KEY, json.dumps(users), "NX"):
+        raise SettingsError("profiles_already_configured", 409)
+
+
+def session_key(token):
+    return PREFIX + ":session:" + hashlib.sha256(token.encode()).hexdigest()
+
+
+def session_cookie(token, max_age=SESSION_TTL):
+    return f"radar={token}; Max-Age={max_age}" + COOKIE_ATTRIBUTES
 
 
 def equal(first, second):
@@ -360,19 +397,56 @@ class handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(payload)
 
-    def authorized(self):
+    def session_token(self):
         try:
             cookie = SimpleCookie(self.headers.get("Cookie", ""))
-            expiry, digest = cookie["radar"].value.split(".", 1)
-            return bool(shared_secret()) and int(expiry) > time.time() and equal(digest, signature(expiry))
-        except (CookieError, KeyError, ValueError):
-            return False
+            token = cookie["radar"].value
+            if re.fullmatch(r"[a-zA-Z0-9_-]{43}", token):
+                return token
+        except (CookieError, KeyError):
+            pass
+        return None
 
-    def cover(self, query):
+    def authorized_profile(self, token, renew=False):
+        if not token:
+            return None
+        key = session_key(token)
+        profile = redis("GETEX", key, "EX", SESSION_TTL) if renew else redis("GET", key)
+        return profile if profile in PROFILES else None
+
+    def login(self, users, body):
+        username, password = body.get("username"), body.get("password")
+        if not isinstance(username, str) or not isinstance(password, str) or len(password) > 128:
+            return self.reply({"error": "invalid_password"}, 401)
+        address = self.headers.get("x-vercel-forwarded-for") or self.client_address[0]
+        rate_key = PREFIX + ":login:" + hashlib.sha256(address.encode()).hexdigest()
+        attempts = redis(
+            "EVAL",
+            "local count = redis.call('INCR', KEYS[1]); "
+            "if count == 1 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end; return count",
+            1, rate_key, LOGIN_WINDOW,
+        )
+        if attempts > LOGIN_ATTEMPTS:
+            return self.reply({"error": "login_limited"}, 429)
+        profile = username.strip().lower()
+        record = users.get(profile, users["max"])
+        valid = equal(password_digest(password, record["salt"]), record["digest"])
+        if profile not in PROFILES or not valid:
+            return self.reply({"error": "invalid_password"}, 401)
+        token = secrets.token_urlsafe(32)
+        redis("SET", session_key(token), profile, "EX", SESSION_TTL)
+        previous = self.session_token()
+        if previous:
+            redis("DEL", session_key(previous))
+        return self.reply({"ok": True}, cookie=session_cookie(token))
+
+    def cover(self, profile, query):
         reel_id = query["cover"][0]
         account = query.get("account", [""])[0]
         if not re.fullmatch(r"[a-z0-9._]{1,30}", account) or not re.fullmatch(r"[\w-]{4,24}", reel_id, re.ASCII):
             return self.reply({"error": "invalid_request"}, 400)
+        if account not in configuration(profile)[0]["accounts"]:
+            return self.reply({"error": "cover_unavailable"}, 404)
         url = stored_cover(account, reel_id)
         if not url:
             return self.reply({"error": "cover_unavailable"}, 404)
@@ -383,7 +457,7 @@ class handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(image)))
-        self.send_header("Cache-Control", "private, max-age=3600")
+        self.send_header("Cache-Control", "private, no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         self.wfile.write(image)
@@ -394,16 +468,21 @@ class handler(BaseHTTPRequestHandler):
             authorization = self.headers.get("Authorization", "")
             if authorization.startswith("Bearer "):
                 if cron and equal(authorization, "Bearer " + cron):
-                    return self.reply(*sync(configuration()[0]["accounts"]))
-                return self.reply({"error": "unauthorized"}, 401)
-            if not shared_secret():
-                return self.reply({"error": "app_unconfigured"}, 503)
-            if not self.authorized():
+                    watchlist = {}
+                    for profile in PROFILES:
+                        watchlist.update(configuration(profile)[0]["accounts"])
+                    return self.reply(*sync(watchlist))
                 return self.reply({"error": "unauthorized"}, 401)
             query = parse_qs(urlsplit(self.path).query)
+            token = self.session_token()
+            profile = self.authorized_profile(token, renew="cover" not in query)
+            if not profile:
+                if not credentials():
+                    return self.reply({"error": "app_unconfigured"}, 503)
+                return self.reply({"error": "unauthorized"}, 401)
             if "cover" in query:
-                return self.cover(query)
-            self.reply(feed())
+                return self.cover(profile, query)
+            self.reply(feed(profile), cookie=session_cookie(token))
         except Exception:
             self.reply({"error": "storage_unavailable"}, 503)
 
@@ -418,25 +497,37 @@ class handler(BaseHTTPRequestHandler):
         except (ValueError, UnicodeError):
             return self.reply({"error": "invalid_request"}, 400)
         try:
-            if not shared_secret():
-                return self.reply({"error": "app_unconfigured"}, 503)
-            if body.get("action") == "login":
-                password = body.get("password")
-                if not isinstance(password, str) or not equal(password, shared_secret()):
-                    return self.reply({"error": "invalid_password"}, 401)
-                expiry = int(time.time()) + 7 * DAY
-                cookie = f"radar={expiry}.{signature(expiry)}; Max-Age={7 * DAY}; Path=/api/radar; Secure; HttpOnly; SameSite=Strict"
-                return self.reply({"ok": True}, cookie=cookie)
-            if not self.authorized():
-                return self.reply({"error": "unauthorized"}, 401)
             action = body.get("action")
+            if action == "configure_profiles":
+                setup_secret = os.environ.get("RADAR_PASSWORD", "")
+                authorization = self.headers.get("Authorization", "")
+                if not setup_secret or not equal(authorization, "Bearer " + setup_secret):
+                    return self.reply({"error": "unauthorized"}, 401)
+                try:
+                    configure_profiles(body.get("passwords"))
+                except SettingsError as error:
+                    return self.reply({"error": error.code}, error.status)
+                return self.reply({"ok": True}, 201)
+            if action == "logout":
+                token = self.session_token()
+                if token:
+                    redis("DEL", session_key(token))
+                return self.reply({"ok": True}, cookie=session_cookie("", 0))
+            if action == "login":
+                users = credentials()
+                if not users:
+                    return self.reply({"error": "app_unconfigured"}, 503)
+                return self.login(users, body)
+            profile = self.authorized_profile(self.session_token())
+            if not profile:
+                return self.reply({"error": "unauthorized"}, 401)
             if action in ("add", "edit", "catalog"):
                 try:
-                    return self.reply(update_configuration(body), 201 if action == "add" else 200)
+                    return self.reply(update_configuration(profile, body), 201 if action == "add" else 200)
                 except SettingsError as error:
                     return self.reply({"error": error.code}, error.status)
             if action == "sync":
-                watchlist = configuration()[0]["accounts"]
+                watchlist = configuration(profile)[0]["accounts"]
                 name = body.get("handle")
                 if name is not None and (not isinstance(name, str) or name not in watchlist):
                     return self.reply({"error": "invalid_profile"}, 400)

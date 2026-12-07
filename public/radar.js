@@ -44,7 +44,8 @@ const palette = [
 const messages = {
   app_unconfigured: "Для ленты нужно подключить проект на Vercel.",
   storage_unavailable: "Не удалось открыть хранилище ленты. Попробуй позже.",
-  invalid_password: "Пароль не подошёл.",
+  invalid_password: "Проверь логин и пароль.",
+  login_limited: "Слишком много попыток. Попробуй снова через несколько минут.",
   invalid_profile: "Введи @username или ссылку на профиль Instagram.",
   duplicate_profile: "Этот аккаунт уже в списке.",
   unknown_profile: "Аккаунт уже изменился. Обнови страницу и попробуй снова.",
@@ -297,6 +298,10 @@ function renderAccounts() {
 
 function renderSettings() {
   const names = new Map(state.catalogs.map((catalog) => [catalog.id, catalog.name]));
+  if (!state.accounts.length) {
+    byId("account-list").replaceChildren(make("li", "account-row", "Добавь Instagram-аккаунт кнопкой «Аккаунт»."));
+    return;
+  }
   byId("account-list").replaceChildren(...state.accounts.map((account) => {
     const row = make("li", "account-row");
     const info = make("div", "account-row-info");
@@ -380,7 +385,8 @@ function renderFeed() {
   renderAuthor(account);
   byId("growth-hint").hidden = sortBy !== "growth" || !rows.length || rows.some((row) => Number.isFinite(row.growth));
   empty.hidden = rows.length > 0;
-  empty.textContent = !allowed.size && state.catalog ? "Этот каталог пока пуст. Добавь аккаунт или перенеси сюда уже отслеживаемый."
+  empty.textContent = !state.accounts.length ? "Добавь первый Instagram-аккаунт кнопкой «Аккаунт»."
+    : !allowed.size && state.catalog ? "Этот каталог пока пуст. Добавь аккаунт или перенеси сюда уже отслеживаемый."
     : state.refreshing ? "Рилсы появятся здесь по мере загрузки аккаунтов."
     : account?.error ? "Instagram не отдал данные этого профиля. Проверь имя и обнови ленту."
     : state.reels.length ? "Здесь пока нет рилсов. Попробуй другой аккаунт или фильтр."
@@ -399,7 +405,9 @@ function show(data) {
   byId("gate").hidden = true;
   byId("workspace").hidden = false;
   byId("top-actions").hidden = false;
-  byId("refresh").disabled = state.refreshing;
+  byId("refresh").disabled = state.refreshing || !state.accounts.length;
+  byId("member-box").hidden = !data.profile;
+  byId("member-name").textContent = data.profile || "";
   renderAccounts();
   renderFeed();
 }
@@ -704,13 +712,24 @@ byId("login-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   event.submitter.disabled = true;
   try {
-    await request({ action: "login", password: byId("password").value });
+    await request({ action: "login", username: byId("username").value, password: byId("password").value });
     byId("password").value = "";
     show(await request());
   } catch (error) {
     byId("gate-message").textContent = message(error);
   } finally {
     event.submitter.disabled = false;
+  }
+});
+byId("logout").addEventListener("click", async (event) => {
+  const button = event.currentTarget;
+  button.disabled = true;
+  try {
+    await request({ action: "logout" });
+    location.reload();
+  } catch (error) {
+    setSync(message(error));
+    button.disabled = false;
   }
 });
 
@@ -734,7 +753,7 @@ if (demo) {
   request().then(show).catch((error) => {
     if (error.message === "unauthorized") {
       byId("login-form").hidden = false;
-      byId("gate-message").textContent = "Введи пароль, чтобы открыть ленту.";
+      byId("gate-message").textContent = "Введи логин и пароль, чтобы открыть свою ленту.";
     } else {
       byId("gate-message").textContent = message(error);
     }

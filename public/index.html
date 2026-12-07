@@ -27,8 +27,10 @@
       <h1>Лента Reels</h1>
       <p id="gate-message" role="status">Загружаем ленту…</p>
       <form id="login-form" hidden>
+        <label for="username">Логин</label>
+        <input id="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="32" required>
         <label for="password">Пароль радара</label>
-        <input id="password" type="password" autocomplete="current-password" required>
+        <input id="password" type="password" autocomplete="current-password" maxlength="128" required>
         <button class="button primary">Войти</button>
       </form>
     </section>
@@ -40,6 +42,10 @@
         </div>
         <nav id="catalog-list" aria-label="Каталоги рилсов"></nav>
         <button type="button" class="library-settings" id="manage-accounts" aria-controls="account-settings" aria-expanded="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="2" fill="var(--sidebar)"/><circle cx="15" cy="17" r="2" fill="var(--sidebar)"/></svg>Настройки аккаунтов</button>
+        <div class="member-box" id="member-box" hidden>
+          <span id="member-name"></span>
+          <button type="button" class="button secondary" id="logout">Выйти</button>
+        </div>
       </aside>
       <div class="stage">
       <div class="page-head">
