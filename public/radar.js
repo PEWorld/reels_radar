@@ -30,7 +30,7 @@ const samples = [
   caption, views, multiple, median: Math.round(views / multiple), aspect, bg, color, video: "/sample.mp4",
 }));
 
-const state = { accounts: [], catalogs: [], reels: [], filter: "all", catalog: "", selected: null };
+const state = { accounts: [], catalogs: [], reels: [], filter: "all", catalog: "", selected: null, refreshing: false };
 const accountDialog = byId("account-dialog");
 const catalogDialog = byId("catalog-dialog");
 const catalogSelect = byId("account-catalog");
@@ -317,6 +317,7 @@ function renderFeed() {
   const account = state.accounts.find((item) => item.handle === selected);
   empty.hidden = rows.length > 0;
   empty.textContent = !allowed.size && state.catalog ? "Этот каталог пока пуст. Добавь аккаунт или перенеси сюда уже отслеживаемый."
+    : state.refreshing ? "Рилсы появятся здесь по мере загрузки аккаунтов."
     : account?.error ? "Instagram не отдал данные этого профиля. Проверь имя и обнови ленту."
     : state.reels.length ? "Здесь пока нет рилсов. Попробуй другой аккаунт или фильтр."
     : "Лента пока пуста. Нажми «Обновить», чтобы загрузить рилсы.";
@@ -334,7 +335,7 @@ function show(data) {
   byId("gate").hidden = true;
   byId("workspace").hidden = false;
   byId("top-actions").hidden = false;
-  byId("refresh").disabled = false;
+  byId("refresh").disabled = state.refreshing;
   renderAccounts();
   renderFeed();
 }
@@ -505,9 +506,34 @@ async function refresh(handle) {
   }
   byId("refresh").disabled = true;
   byId("add-toggle").disabled = true;
-  setSync(handle ? "Загружаем рилсы нового аккаунта…" : "Обновляем рилсы…");
+  state.refreshing = true;
+  const targets = new Map(state.accounts.filter((account) => !handle || account.handle === handle)
+    .map((account) => [account.handle, account.checkedAt]));
+  const loadingText = handle ? "Загружаем рилсы @" + handle + "…" : "Обновляем рилсы…";
+  setSync(loadingText);
+  renderFeed();
+  let polling = false;
+  let finished = false;
+  let previousCount = 0;
+  const timer = setInterval(async () => {
+    if (polling) return;
+    polling = true;
+    try {
+      const data = await request();
+      if (finished) return;
+      const count = data.accounts.filter((account) =>
+        targets.has(account.handle) && account.checkedAt !== targets.get(account.handle)).length;
+      if (count === previousCount) return;
+      previousCount = count;
+      show(data);
+      setSync(loadingText + " Проверено " + count + " из " + targets.size + ".");
+    } catch { /* The refresh request displays its own error. */ }
+    finally { polling = false; }
+  }, 3000);
   try {
     const result = await request({ action: "sync", handle });
+    finished = true;
+    state.refreshing = false;
     show(await request());
     const failures = result.failed.length ? " Instagram не отдал данные: " + result.failed.map((item) => "@" + item).join(", ") + "." : "";
     const pending = result.pending ? " Осталось профилей: " + result.pending + ". Нажми «Обновить» ещё раз." : "";
@@ -515,6 +541,12 @@ async function refresh(handle) {
   } catch (error) {
     setSync(message(error));
   } finally {
+    finished = true;
+    clearInterval(timer);
+    if (state.refreshing) {
+      state.refreshing = false;
+      renderFeed();
+    }
     byId("refresh").disabled = false;
     byId("add-toggle").disabled = false;
   }

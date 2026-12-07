@@ -21,6 +21,8 @@ STARTER_ACCOUNTS = (
 PREFIX = "reels-radar:v1"
 SETTINGS_KEY = PREFIX + ":settings"
 DAY = 86400
+REELS_PER_ACCOUNT = 10
+REEL_HISTORY_LIMIT = 45
 MAX_COVER_BYTES = 1_000_000
 COVER_TYPES = {"image/jpeg", "image/png", "image/webp", "image/avif"}
 
@@ -221,8 +223,11 @@ def fetch_cover(url):
 
 def collect(client, username):
     user_id = client.user_info_by_username_v1(username).pk
+    page, cursor = client.user_clips_paginated_v1(user_id, amount=REELS_PER_ACCOUNT)
+    if not page and cursor is None:
+        raise RuntimeError("reels_unavailable")
     clips = {}
-    for media in client.user_clips(user_id, amount=45):
+    for media in page[:REELS_PER_ACCOUNT]:
         if not re.fullmatch(r"[\w-]{4,24}", media.code, re.ASCII):
             continue
         counter = media.play_count
@@ -241,14 +246,23 @@ def collect(client, username):
     return list(clips.values())
 
 
+def merge_history(previous, current):
+    by_id = {row["id"]: row for row in previous}
+    by_id.update((row["id"], row) for row in current)
+    return sorted(by_id.values(), key=lambda row: row["published"], reverse=True)[:REEL_HISTORY_LIMIT]
+
+
 def feed():
     config, _ = configuration()
     snapshots = saved()
     profiles, reels = [], []
     for name, settings in config["accounts"].items():
         snapshot = snapshots.get(name, {})
-        profiles.append(dict(handle=name, **settings, updated=snapshot.get("updated"), error=snapshot.get("error")))
-        reels.extend(ranked(snapshot.get("reels", [])))
+        profiles.append(dict(
+            handle=name, **settings, updated=snapshot.get("updated"),
+            checkedAt=snapshot.get("checkedAt"), error=snapshot.get("error"),
+        ))
+        reels.extend(list(ranked(snapshot.get("reels", [])))[:REELS_PER_ACCOUNT])
     catalogs = [dict(id=key, name=name) for key, name in config["catalogs"].items()]
     return dict(accounts=profiles, catalogs=catalogs, reels=reels)
 
@@ -275,14 +289,16 @@ def sync(watchlist):
         for username in queue:
             if time.monotonic() >= deadline:
                 break
+            previous = snapshots.get(username, {})
             try:
                 reels = collect(client, username)
             except Exception:
-                snapshot = dict(snapshots.get(username, {}), error="profile_unavailable")
+                snapshot = dict(previous, error="profile_unavailable")
                 failed.append(username)
             else:
-                snapshot = dict(reels=reels, updated=int(time.time()))
+                snapshot = dict(reels=merge_history(previous.get("reels", []), reels), updated=int(time.time()))
                 updated.append(username)
+            snapshot["checkedAt"] = time.time()
             redis("HSET", PREFIX + ":snapshots", username, json.dumps(snapshot, ensure_ascii=False))
         return dict(updated=updated, failed=failed, pending=len(queue) - len(updated) - len(failed)), 200
     finally:
