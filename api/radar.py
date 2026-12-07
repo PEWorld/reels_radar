@@ -23,6 +23,8 @@ SETTINGS_KEY = PREFIX + ":settings"
 DAY = 86400
 REELS_PER_ACCOUNT = 10
 REEL_HISTORY_LIMIT = 45
+MEDIAN_WINDOW = 30
+MIN_MEDIAN_SAMPLE = 5
 MAX_COVER_BYTES = 1_000_000
 COVER_TYPES = {"image/jpeg", "image/png", "image/webp", "image/avif"}
 
@@ -53,8 +55,8 @@ def ranked(reels):
             older["views"] for older in ordered[index + 1:]
             if older["published"] < row["published"]
             and older["published"] <= mature_before and older["views"] is not None
-        ][:30]
-        baseline = median(history) if len(history) >= 5 else None
+        ][:MEDIAN_WINDOW]
+        baseline = median(history) if len(history) >= MIN_MEDIAN_SAMPLE else None
         multiple = row["views"] / baseline if baseline and row["views"] is not None else None
         yield dict(row, median=baseline, multiple=multiple)
 
@@ -246,10 +248,33 @@ def collect(client, username):
     return list(clips.values())
 
 
-def merge_history(previous, current):
+def merge_history(previous, current, measured_at):
     by_id = {row["id"]: row for row in previous}
-    by_id.update((row["id"], row) for row in current)
+    for row in current:
+        old = by_id.get(row["id"], {})
+        old_time = old.get("measuredAt")
+        has_pair = (
+            row["views"] is not None and old.get("views") is not None
+            and old_time is not None and old_time < measured_at
+        )
+        by_id[row["id"]] = dict(
+            row,
+            measuredAt=measured_at if row["views"] is not None else None,
+            growth=row["views"] - old["views"] if has_pair else None,
+            growthSeconds=measured_at - old_time if has_pair else None,
+        )
     return sorted(by_id.values(), key=lambda row: row["published"], reverse=True)[:REEL_HISTORY_LIMIT]
+
+
+def author_summary(ordered):
+    with_views = [row for row in ordered if row["views"] is not None]
+    age_cutoff = time.time() - 7 * DAY
+    history = [row["views"] for row in with_views if row["published"] <= age_cutoff][:MEDIAN_WINDOW]
+    return {
+        "median": median(history) if len(history) >= MIN_MEDIAN_SAMPLE else None,
+        "sampleSize": len(history),
+        "top": sorted(with_views, key=lambda row: row["views"], reverse=True)[:3],
+    }
 
 
 def feed():
@@ -258,11 +283,12 @@ def feed():
     profiles, reels = [], []
     for name, settings in config["accounts"].items():
         snapshot = snapshots.get(name, {})
+        ordered = list(ranked(snapshot.get("reels", [])))
         profiles.append(dict(
             handle=name, **settings, updated=snapshot.get("updated"),
-            checkedAt=snapshot.get("checkedAt"), error=snapshot.get("error"),
+            checkedAt=snapshot.get("checkedAt"), error=snapshot.get("error"), insights=author_summary(ordered),
         ))
-        reels.extend(list(ranked(snapshot.get("reels", [])))[:REELS_PER_ACCOUNT])
+        reels.extend(ordered[:REELS_PER_ACCOUNT])
     catalogs = [dict(id=key, name=name) for key, name in config["catalogs"].items()]
     return dict(accounts=profiles, catalogs=catalogs, reels=reels)
 
@@ -296,7 +322,11 @@ def sync(watchlist):
                 snapshot = dict(previous, error="profile_unavailable")
                 failed.append(username)
             else:
-                snapshot = dict(reels=merge_history(previous.get("reels", []), reels), updated=int(time.time()))
+                measured_at = time.time()
+                snapshot = dict(
+                    reels=merge_history(previous.get("reels", []), reels, measured_at),
+                    updated=int(measured_at),
+                )
                 updated.append(username)
             snapshot["checkedAt"] = time.time()
             redis("HSET", PREFIX + ":snapshots", username, json.dumps(snapshot, ensure_ascii=False))

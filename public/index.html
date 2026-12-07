@@ -65,10 +65,19 @@
         </div>
         <div class="toolbar-right">
           <select id="profile" aria-label="Аккаунт"><option value="">Все аккаунты</option></select>
-          <select id="sort" aria-label="Сортировка"><option value="recent">Сначала новые</option><option value="multiple">По множителю</option><option value="views">По просмотрам</option></select>
+          <select id="sort" aria-label="Сортировка"><option value="recent">Сначала новые</option><option value="multiple">По множителю</option><option value="views">По просмотрам</option><option value="growth">По приросту</option></select>
         </div>
       </div>
       <p id="sync-message" role="status" hidden></p>
+      <section id="author-panel" class="author-panel" aria-labelledby="author-title" hidden>
+        <div class="author-head">
+          <h2 id="author-title" tabindex="-1"></h2>
+          <p id="author-median"></p>
+        </div>
+        <ol id="author-top" class="author-top" aria-label="Самые просматриваемые рилсы"></ol>
+        <p id="author-empty" class="author-empty" hidden>Топ появится после загрузки просмотров.</p>
+      </section>
+      <p id="growth-hint" class="growth-hint" hidden>Прирост появится после второго замера просмотров.</p>
       <p id="empty" class="empty" hidden></p>
       <section id="feed" class="feed" aria-label="Ролики"></section>
       </div>

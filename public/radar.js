@@ -28,6 +28,7 @@ const samples = [
 ].map(([caption, views, multiple, aspect, bg, color], index) => ({
   id: "sample-" + index, account: sampleAccounts[index].handle, published: now - index * 34000,
   caption, views, multiple, median: Math.round(views / multiple), aspect, bg, color, video: "/sample.mp4",
+  growth: index < 7 ? Math.round(views * (0.25 - index * 0.03)) : null, growthSeconds: oneDay,
 }));
 
 const state = { accounts: [], catalogs: [], reels: [], filter: "all", catalog: "", selected: null, refreshing: false };
@@ -88,6 +89,19 @@ function displayView(views) {
   if (views >= 1e6) return ratio.format(views / 1e6) + " млн";
   if (views >= 1e3) return ratio.format(views / 1e3) + " тыс.";
   return number.format(views);
+}
+
+function growthLabel(row) {
+  const sign = row.growth < 0 ? "−" : row.growth > 0 ? "+" : "";
+  const change = sign + displayView(Math.abs(row.growth));
+  const minutes = Math.floor(row.growthSeconds / 60);
+  if (minutes < 1) return change + " · <1 мин";
+  if (minutes < 60) return change + " за " + minutes + " мин";
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return change + " за " + hours + " ч";
+  const days = Math.floor(hours / 24);
+  const rest = hours % 24;
+  return change + " за " + days + " д" + (rest ? " " + rest + " ч" : "");
 }
 
 function handleFrom(input) {
@@ -219,8 +233,23 @@ function card(row, color) {
   const byline = make("div", "byline");
   const time = make("time", "", date.format(row.published * 1000));
   time.dateTime = new Date(row.published * 1000).toISOString();
-  byline.append(make("span", "", "@" + row.account), time);
-  caption.append(viewsLine, byline);
+  const author = make("button", "author-link", "@" + row.account);
+  author.type = "button";
+  author.title = "Топ автора @" + row.account;
+  author.addEventListener("click", () => {
+    profile.value = row.account;
+    renderFeed();
+    byId("author-title").focus();
+  });
+  byline.append(author, time);
+  caption.append(viewsLine);
+  if (Number.isFinite(row.growth) && Number.isFinite(row.growthSeconds)) {
+    const growth = make("p", "reel-growth", growthLabel(row));
+    if (row.growth > 0) growth.classList.add("positive");
+    growth.title = "Изменение просмотров между последними замерами";
+    caption.append(growth);
+  }
+  caption.append(byline);
   wrapper.append(button, caption);
   return wrapper;
 }
@@ -303,6 +332,39 @@ function selectCatalog(id) {
   toggleSettings(false);
 }
 
+function renderAuthor(account) {
+  const panel = byId("author-panel");
+  panel.hidden = !account;
+  if (!account) return;
+  const insights = account.insights || { median: null, sampleSize: 0, top: [] };
+  byId("author-title").textContent = "Топ автора @" + account.handle;
+  const sampleSize = insights.sampleSize;
+  const noun = { one: "рилс", few: "рилса", many: "рилсов" }[plurals.select(sampleSize)];
+  byId("author-median").textContent = insights.median === null
+    ? "Медиана появится после пяти рилсов старше недели"
+    : "Медиана " + displayView(insights.median) + " просмотров · " + sampleSize + " " + noun + " старше недели";
+  byId("author-top").replaceChildren(...insights.top.map((row) => {
+    const day = date.format(row.published * 1000);
+    const item = make("li");
+    const button = make("button", "author-reel");
+    button.type = "button";
+    const icon = make("span", "author-play");
+    icon.append(playIcon());
+    const description = make("span", "author-reel-description");
+    const caption = row.caption?.trim();
+    description.append(
+      make("strong", "", displayView(row.views) + " просмотров"),
+      make("span", "author-reel-caption", caption || "Рилс от " + day),
+    );
+    button.append(icon, description);
+    button.title = (caption || "Рилс") + " · " + day;
+    button.addEventListener("click", () => openPlayer(row));
+    item.append(button);
+    return item;
+  }));
+  byId("author-empty").hidden = insights.top.length > 0;
+}
+
 function renderFeed() {
   const selected = profile.value;
   const recentAfter = Math.floor(Date.now() / 1000) - 7 * oneDay;
@@ -311,10 +373,12 @@ function renderFeed() {
   const rows = state.reels.filter((row) => allowed.has(row.account)
     && (state.filter !== "new" || row.published >= recentAfter)
     && (state.filter !== "above" || row.multiple > 1));
-  const sortBy = { recent: "published", views: "views", multiple: "multiple" }[byId("sort").value];
-  rows.sort((a, b) => (b[sortBy] ?? -1) - (a[sortBy] ?? -1) || b.published - a.published);
+  const sortBy = { recent: "published", views: "views", multiple: "multiple", growth: "growth" }[byId("sort").value];
+  rows.sort((a, b) => (b[sortBy] ?? -Infinity) - (a[sortBy] ?? -Infinity) || b.published - a.published);
   const empty = byId("empty");
-  const account = state.accounts.find((item) => item.handle === selected);
+  const account = allowed.get(selected);
+  renderAuthor(account);
+  byId("growth-hint").hidden = sortBy !== "growth" || !rows.length || rows.some((row) => Number.isFinite(row.growth));
   empty.hidden = rows.length > 0;
   empty.textContent = !allowed.size && state.catalog ? "Этот каталог пока пуст. Добавь аккаунт или перенеси сюда уже отслеживаемый."
     : state.refreshing ? "Рилсы появятся здесь по мере загрузки аккаунтов."
@@ -344,7 +408,8 @@ function openPlayer(row) {
   state.selected = row;
   byId("player-title").textContent = "@" + row.account;
   byId("player-stats").textContent = displayView(row.views) + (row.views === null ? "" : " просмотров")
-    + (row.multiple === null ? "" : " · " + ratio.format(row.multiple) + "× медианы");
+    + (row.multiple === null ? "" : " · " + ratio.format(row.multiple) + "× медианы")
+    + (Number.isFinite(row.growth) && Number.isFinite(row.growthSeconds) ? " · " + growthLabel(row) : "");
   byId("player-message").textContent = "";
   byId("download").disabled = !row.video;
   byId("copy").hidden = demo;
@@ -659,6 +724,10 @@ if (demo) {
       library.accounts.push(...extra.map(({ handle }) => ({ handle, catalog: "", color: null })));
     }
   } catch { /* start with the demo list */ }
+  for (const account of library.accounts) {
+    const row = samples.find((sample) => sample.account === account.handle);
+    if (row) account.insights = { median: row.median, sampleSize: 12, top: [row] };
+  }
   byId("demo-label").hidden = false;
   show({ ...library, reels: samples });
 } else {
