@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="referrer" content="no-referrer">
+  <title>Reels Radar</title>
+  <link rel="stylesheet" href="/radar.css">
+  <script type="module" src="/radar.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="wordmark" href="/" aria-label="Reels Radar, главная">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5a4.5 4.5 0 0 0 0 9M12 12l5.5-5.5"/><circle cx="12" cy="12" r="1" fill="currentColor"/></svg>
+        Reels Radar
+      </a>
+      <div class="top-actions" id="top-actions" hidden>
+        <button class="button secondary" id="refresh" type="button" aria-label="Обновить ленту" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2 6m2-11v5h-5"/></svg><span>Обновить</span></button>
+        <button class="button primary" id="add-toggle" type="button" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>Аккаунт</button>
+      </div>
+    </div>
+  </header>
+  <main>
+    <section class="gate" id="gate">
+      <h1>Лента Reels</h1>
+      <p id="gate-message" role="status">Загружаем ленту…</p>
+      <form id="login-form" hidden>
+        <label for="password">Пароль радара</label>
+        <input id="password" type="password" autocomplete="current-password" required>
+        <button class="button primary">Войти</button>
+      </form>
+    </section>
+    <section id="workspace" hidden>
+      <aside class="library" aria-label="Библиотека">
+        <div class="library-heading">
+          <h2>Каталоги</h2>
+          <button type="button" class="icon-button" id="new-catalog" aria-label="Создать каталог" title="Создать каталог"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
+        </div>
+        <nav id="catalog-list" aria-label="Каталоги рилсов"></nav>
+        <button type="button" class="library-settings" id="manage-accounts" aria-controls="account-settings" aria-expanded="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="2" fill="var(--sidebar)"/><circle cx="15" cy="17" r="2" fill="var(--sidebar)"/></svg>Настройки аккаунтов</button>
+      </aside>
+      <div class="stage">
+      <div class="page-head">
+        <div>
+          <div class="heading-line">
+            <h1 id="feed-title">Лента Reels</h1>
+            <button type="button" class="icon-button" id="rename-catalog" aria-label="Переименовать каталог" title="Переименовать каталог" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 15-1 5 5-1L20 8l-4-4L5 15Zm9-9 4 4"/></svg></button>
+          </div>
+          <p id="subtitle"></p>
+        </div>
+        <span class="demo-label" id="demo-label" hidden>Демо-данные</span>
+      </div>
+      <section id="account-settings" class="account-settings" aria-labelledby="accounts-title" hidden>
+        <div class="settings-head"><h2 id="accounts-title">Аккаунты</h2><button type="button" class="button secondary" id="close-accounts">Готово</button></div>
+        <ul id="account-list"></ul>
+      </section>
+      <div id="feed-panel">
+      <div class="toolbar">
+        <div class="segments" role="group" aria-label="Фильтр ленты">
+          <button type="button" data-filter="all" aria-pressed="true">Все</button>
+          <button type="button" data-filter="new" aria-pressed="false">Новые</button>
+          <button type="button" data-filter="above" aria-pressed="false">Выше медианы</button>
+        </div>
+        <div class="toolbar-right">
+          <select id="profile" aria-label="Аккаунт"><option value="">Все аккаунты</option></select>
+          <select id="sort" aria-label="Сортировка"><option value="recent">Сначала новые</option><option value="multiple">По множителю</option><option value="views">По просмотрам</option></select>
+        </div>
+      </div>
+      <p id="sync-message" role="status" hidden></p>
+      <p id="empty" class="empty" hidden></p>
+      <section id="feed" class="feed" aria-label="Ролики"></section>
+      </div>
+      </div>
+    </section>
+  </main>
+  <dialog class="settings-dialog" id="account-dialog" aria-labelledby="account-form-title">
+    <form class="editor" id="add-form">
+      <h2 id="account-form-title">Добавить аккаунт</h2>
+      <div class="field"><label for="handle">Instagram-аккаунт</label><input id="handle" placeholder="@username или ссылка на профиль" autocomplete="off" required autofocus></div>
+      <div class="field"><label for="account-catalog">Каталог</label><select id="account-catalog"></select></div>
+      <div class="field" id="inline-catalog" hidden><label for="new-catalog-name">Название нового каталога</label><input id="new-catalog-name" maxlength="48" autocomplete="off"></div>
+      <div class="color-settings">
+        <label class="switch-row"><span>Выделять цветом</span><input id="highlight-toggle" type="checkbox" role="switch"></label>
+        <div class="color-picker" id="color-picker" hidden>
+          <label for="accent-color">Цвет карточек</label>
+          <div id="swatches" class="swatches" role="group" aria-label="Цвет карточек"></div>
+          <input id="accent-color" type="color" value="#d45b82" aria-label="Свой цвет" title="Свой цвет">
+        </div>
+      </div>
+      <p class="form-message" id="form-message" role="alert"></p>
+      <div class="editor-actions"><button type="button" class="button secondary" id="cancel-add">Отмена</button><button class="button primary" id="submit-account">Добавить</button></div>
+    </form>
+  </dialog>
+  <dialog class="settings-dialog" id="catalog-dialog" aria-labelledby="catalog-form-title">
+    <form class="editor" id="catalog-form">
+      <h2 id="catalog-form-title">Новый каталог</h2>
+      <div class="field"><label for="catalog-name">Название</label><input id="catalog-name" maxlength="48" autocomplete="off" required autofocus></div>
+      <p class="form-message" id="catalog-message" role="alert"></p>
+      <div class="editor-actions"><button type="button" class="button secondary" id="cancel-catalog">Отмена</button><button class="button primary" id="submit-catalog">Создать</button></div>
+    </form>
+  </dialog>
+  <dialog id="player" aria-labelledby="player-title">
+    <div class="player-top">
+      <div><h2 id="player-title"></h2><p id="player-stats"></p></div>
+      <form method="dialog"><button class="circle" aria-label="Закрыть плеер"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></form>
+    </div>
+    <div class="player-stage">
+      <video id="video" controls playsinline preload="metadata"></video>
+      <p id="video-unavailable" hidden>Видео недоступно в плеере. Открой оригинал в Instagram.</p>
+    </div>
+    <div class="player-bottom">
+      <button class="button player-button" id="download" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>Скачать MP4</button>
+      <button class="button player-button" id="copy" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m10 13 4-4m-5 7-2 2a3.5 3.5 0 0 1-5-5l4-4a3.5 3.5 0 0 1 5 0m2-1 2-2a3.5 3.5 0 0 1 5 5l-4 4a3.5 3.5 0 0 1-5 0"/></svg>Скопировать ссылку</button>
+      <a class="button player-button" id="original" target="_blank" rel="noopener noreferrer">Открыть в Instagram</a>
+      <p id="player-message" role="status"></p>
+    </div>
+  </dialog>
+</body>
+</html>

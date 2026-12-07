@@ -1,0 +1,400 @@
+import hashlib
+import hmac
+import json
+import logging
+import os
+import re
+import time
+from http.cookies import CookieError, SimpleCookie
+from http.client import HTTPException, HTTPSConnection
+from http.server import BaseHTTPRequestHandler
+from statistics import median
+from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.request import Request, urlopen
+from uuid import uuid4
+
+
+STARTER_ACCOUNTS = (
+    "minolee.mp4", "abigaildaniellla", "kallawaymarketing", "angelinaabalandina", "hunterhasideas",
+    "slushai.ksush", "jordanjcreates", "thechefdom", "floofysocials", "danny_fiftyfifty",
+)
+PREFIX = "reels-radar:v1"
+SETTINGS_KEY = PREFIX + ":settings"
+DAY = 86400
+MAX_COVER_BYTES = 1_000_000
+COVER_TYPES = {"image/jpeg", "image/png", "image/webp", "image/avif"}
+
+
+def account_name(value):
+    if not isinstance(value, str):
+        raise ValueError
+    value = value.strip()
+    if "://" in value:
+        url = urlsplit(value)
+        if url.scheme != "https" or url.netloc not in {"instagram.com", "www.instagram.com"}:
+            raise ValueError
+        parts = url.path.strip("/").split("/")
+        if len(parts) != 1 and not (len(parts) == 2 and parts[1] == "reels"):
+            raise ValueError
+        value = parts[0]
+    value = value.removeprefix("@").lower()
+    if not re.fullmatch(r"[a-z0-9._]{1,30}", value):
+        raise ValueError
+    return value
+
+
+def ranked(reels):
+    ordered = sorted(reels, key=lambda row: row["published"], reverse=True)
+    mature_before = time.time() - 7 * DAY
+    for index, row in enumerate(ordered):
+        history = [
+            older["views"] for older in ordered[index + 1:]
+            if older["published"] < row["published"]
+            and older["published"] <= mature_before and older["views"] is not None
+        ][:30]
+        baseline = median(history) if len(history) >= 5 else None
+        multiple = row["views"] / baseline if baseline and row["views"] is not None else None
+        yield dict(row, median=baseline, multiple=multiple)
+
+
+def redis(*args):
+    url = os.environ.get("UPSTASH_REDIS_REST_URL") or os.environ.get("KV_REST_API_URL")
+    token = os.environ.get("UPSTASH_REDIS_REST_TOKEN") or os.environ.get("KV_REST_API_TOKEN")
+    if not url or not token:
+        raise RuntimeError("storage_unconfigured")
+    request = Request(url, json.dumps(args).encode(), {
+        "Authorization": "Bearer " + token,
+        "Content-Type": "application/json",
+    })
+    with urlopen(request, timeout=7) as response:
+        payload = json.load(response)
+    if "error" in payload:
+        raise RuntimeError("storage_error")
+    return payload["result"]
+
+
+def configuration():
+    raw = redis("GET", SETTINGS_KEY)
+    if raw is not None:
+        return json.loads(raw), raw
+    pairs = redis("HGETALL", PREFIX + ":accounts") or []
+    handles = dict.fromkeys((*STARTER_ACCOUNTS, *pairs[::2]))
+    return {
+        "catalogs": {},
+        "accounts": {name: {"catalog": "", "color": None} for name in handles},
+    }, None
+
+
+class SettingsError(ValueError):
+    def __init__(self, code, status=400):
+        self.code = code
+        self.status = status
+
+
+def catalog_title(value):
+    if not isinstance(value, str):
+        raise SettingsError("invalid_catalog")
+    title = " ".join(value.split())
+    if not 1 <= len(title) <= 48:
+        raise SettingsError("invalid_catalog")
+    return title
+
+
+def save_catalog(config, title, catalog_id=""):
+    catalogs = config["catalogs"]
+    if catalog_id and catalog_id not in catalogs:
+        raise SettingsError("unknown_catalog", 404)
+    title = catalog_title(title)
+    if title.casefold() == "все" or any(
+        name.casefold() == title.casefold() for key, name in catalogs.items() if key != catalog_id
+    ):
+        raise SettingsError("duplicate_catalog", 409)
+    catalog_id = catalog_id or uuid4().hex
+    catalogs[catalog_id] = title
+    return catalog_id
+
+
+def edit_configuration(config, body):
+    action = body["action"]
+    if action == "catalog":
+        catalog_id = body.get("id", "")
+        if not isinstance(catalog_id, str):
+            raise SettingsError("invalid_catalog")
+        return {"catalog": save_catalog(config, body.get("name"), catalog_id)}
+
+    watchlist = config["accounts"]
+    try:
+        name = account_name(body.get("handle"))
+        original = account_name(body.get("original")) if action == "edit" else None
+    except ValueError:
+        raise SettingsError("invalid_profile") from None
+    if original and original not in watchlist:
+        raise SettingsError("unknown_profile", 404)
+    if name != original and name in watchlist:
+        raise SettingsError("duplicate_profile", 409)
+    color = body.get("color")
+    if color is not None and (not isinstance(color, str) or not re.fullmatch(r"#[a-fA-F0-9]{6}", color)):
+        raise SettingsError("invalid_color")
+    catalog_id = body.get("catalog", "")
+    if not isinstance(catalog_id, str) or (catalog_id and catalog_id not in config["catalogs"]):
+        raise SettingsError("unknown_catalog", 404)
+    if "newCatalog" in body:
+        catalog_id = save_catalog(config, body["newCatalog"])
+    if original and original != name:
+        watchlist.pop(original)
+    watchlist[name] = {"catalog": catalog_id, "color": color.lower() if color else None}
+    return {"handle": name, "catalog": catalog_id}
+
+
+def update_configuration(body):
+    for _ in range(3):
+        config, previous = configuration()
+        result = edit_configuration(config, body)
+        if redis(
+            "EVAL",
+            "local current = redis.call('GET', KEYS[1]); "
+            "if (current or '') ~= ARGV[1] then return 0 end; "
+            "redis.call('SET', KEYS[1], ARGV[2]); return 1",
+            1, SETTINGS_KEY, previous or "", json.dumps(config, ensure_ascii=False),
+        ):
+            return result
+    raise SettingsError("settings_conflict", 409)
+
+
+def saved():
+    pairs = redis("HGETALL", PREFIX + ":snapshots") or []
+    return {key: json.loads(value) for key, value in zip(pairs[::2], pairs[1::2])}
+
+
+def instagram():
+    cookie = os.environ.get("IG_SESSIONID", "").strip()
+    if not re.fullmatch(r"[0-9]+[:%].{20,512}", cookie):
+        raise RuntimeError("instagram_unconfigured")
+    from instagrapi import Client
+
+    client = Client(request_timeout=7)
+    client.logger = logging.getLogger("radar.instagram")
+    for name in ("radar.instagram", "private_request", "public_request"):
+        logging.getLogger(name).disabled = True
+    client.login_by_sessionid(unquote(cookie))
+    return client
+
+
+def cdn_url(value):
+    url = urlsplit(str(value or ""))
+    domain = url.hostname or ""
+    if (url.scheme == "https" and url.netloc == domain
+            and domain.endswith((".cdninstagram.com", ".fbcdn.net"))):
+        return url.geturl()
+    return ""
+
+
+def stored_cover(account, reel_id):
+    raw = redis("HGET", PREFIX + ":snapshots", account)
+    if not raw:
+        return ""
+    for reel in json.loads(raw).get("reels", []):
+        if reel["id"] == reel_id:
+            return cdn_url(reel.get("cover"))
+    return ""
+
+
+def fetch_cover(url):
+    address = urlsplit(url)
+    path = address.path or "/"
+    if address.query:
+        path += "?" + address.query
+    connection = HTTPSConnection(address.hostname, timeout=6)
+    try:
+        connection.request("GET", path, headers={"Accept": "image/avif,image/webp,image/png,image/jpeg"})
+        response = connection.getresponse()
+        content_type = response.headers.get_content_type()
+        if response.status != 200 or content_type not in COVER_TYPES:
+            raise ValueError
+        image = response.read(MAX_COVER_BYTES + 1)
+        if not image or len(image) > MAX_COVER_BYTES:
+            raise ValueError
+        return content_type, image
+    finally:
+        connection.close()
+
+
+def collect(client, username):
+    user_id = client.user_info_by_username_v1(username).pk
+    clips = {}
+    for media in client.user_clips(user_id, amount=45):
+        if not re.fullmatch(r"[\w-]{4,24}", media.code, re.ASCII):
+            continue
+        counter = media.play_count
+        dimensions = media.dimensions
+        aspect = (dimensions.width / dimensions.height) if dimensions and dimensions.width and dimensions.height else 0.66
+        clips[media.code] = {
+            "id": media.code,
+            "account": username,
+            "published": media.taken_at.timestamp(),
+            "caption": (media.caption_text or "")[:360],
+            "views": counter if type(counter) is int and counter > 0 and not media.like_and_view_counts_disabled else None,
+            "cover": cdn_url(media.thumbnail_url),
+            "video": cdn_url(media.video_url),
+            "aspect": max(0.55, min(aspect, 1)),
+        }
+    return list(clips.values())
+
+
+def feed():
+    config, _ = configuration()
+    snapshots = saved()
+    profiles, reels = [], []
+    for name, settings in config["accounts"].items():
+        snapshot = snapshots.get(name, {})
+        profiles.append(dict(handle=name, **settings, updated=snapshot.get("updated"), error=snapshot.get("error")))
+        reels.extend(ranked(snapshot.get("reels", [])))
+    catalogs = [dict(id=key, name=name) for key, name in config["catalogs"].items()]
+    return dict(accounts=profiles, catalogs=catalogs, reels=reels)
+
+
+def sync(watchlist):
+    lock = PREFIX + ":sync"
+    nonce = uuid4().hex
+    if not redis("SET", lock, nonce, "NX", "EX", 200):
+        return {"error": "sync_in_progress"}, 409
+    try:
+        try:
+            client = instagram()
+        except RuntimeError as error:
+            if str(error) == "instagram_unconfigured":
+                return {"error": "instagram_unconfigured"}, 503
+            return {"error": "instagram_session_failed"}, 502
+        except Exception:
+            return {"error": "instagram_session_failed"}, 502
+        snapshots = saved()
+        updated, failed = [], []
+        deadline = time.monotonic() + 125
+        # Oldest first after a partial refresh.
+        queue = sorted(watchlist, key=lambda name: snapshots.get(name, {}).get("updated") or 0)
+        for username in queue:
+            if time.monotonic() >= deadline:
+                break
+            try:
+                reels = collect(client, username)
+            except Exception:
+                snapshot = dict(snapshots.get(username, {}), error="profile_unavailable")
+                failed.append(username)
+            else:
+                snapshot = dict(reels=reels, updated=int(time.time()))
+                updated.append(username)
+            redis("HSET", PREFIX + ":snapshots", username, json.dumps(snapshot, ensure_ascii=False))
+        return dict(updated=updated, failed=failed, pending=len(queue) - len(updated) - len(failed)), 200
+    finally:
+        redis("EVAL", "if redis.call('GET',KEYS[1])==ARGV[1] then return redis.call('DEL',KEYS[1]) end", 1, lock, nonce)
+
+
+def shared_secret():
+    return os.environ.get("RADAR_PASSWORD", "")
+
+
+def signature(expiry):
+    return hmac.new(shared_secret().encode(), f"radar:{expiry}".encode(), hashlib.sha256).hexdigest()
+
+
+def equal(first, second):
+    return hmac.compare_digest(first.encode(), second.encode())
+
+
+class handler(BaseHTTPRequestHandler):
+    def reply(self, body, status=200, cookie=None):
+        payload = json.dumps(body, ensure_ascii=False).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Cache-Control", "private, no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if cookie:
+            self.send_header("Set-Cookie", cookie)
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def authorized(self):
+        try:
+            cookie = SimpleCookie(self.headers.get("Cookie", ""))
+            expiry, digest = cookie["radar"].value.split(".", 1)
+            return bool(shared_secret()) and int(expiry) > time.time() and equal(digest, signature(expiry))
+        except (CookieError, KeyError, ValueError):
+            return False
+
+    def cover(self, query):
+        reel_id = query["cover"][0]
+        account = query.get("account", [""])[0]
+        if not re.fullmatch(r"[a-z0-9._]{1,30}", account) or not re.fullmatch(r"[\w-]{4,24}", reel_id, re.ASCII):
+            return self.reply({"error": "invalid_request"}, 400)
+        url = stored_cover(account, reel_id)
+        if not url:
+            return self.reply({"error": "cover_unavailable"}, 404)
+        try:
+            content_type, image = fetch_cover(url)
+        except (HTTPException, OSError, ValueError):
+            return self.reply({"error": "cover_unavailable"}, 502)
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(image)))
+        self.send_header("Cache-Control", "private, max-age=3600")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(image)
+
+    def do_GET(self):
+        try:
+            cron = os.environ.get("CRON_SECRET", "")
+            authorization = self.headers.get("Authorization", "")
+            if authorization.startswith("Bearer "):
+                if cron and equal(authorization, "Bearer " + cron):
+                    return self.reply(*sync(configuration()[0]["accounts"]))
+                return self.reply({"error": "unauthorized"}, 401)
+            if not shared_secret():
+                return self.reply({"error": "app_unconfigured"}, 503)
+            if not self.authorized():
+                return self.reply({"error": "unauthorized"}, 401)
+            query = parse_qs(urlsplit(self.path).query)
+            if "cover" in query:
+                return self.cover(query)
+            self.reply(feed())
+        except Exception:
+            self.reply({"error": "storage_unavailable"}, 503)
+
+    def do_POST(self):
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if self.headers.get_content_type() != "application/json" or not 1 <= length <= 2048:
+                raise ValueError
+            body = json.loads(self.rfile.read(length))
+            if not isinstance(body, dict):
+                raise ValueError
+        except (ValueError, UnicodeError):
+            return self.reply({"error": "invalid_request"}, 400)
+        try:
+            if not shared_secret():
+                return self.reply({"error": "app_unconfigured"}, 503)
+            if body.get("action") == "login":
+                password = body.get("password")
+                if not isinstance(password, str) or not equal(password, shared_secret()):
+                    return self.reply({"error": "invalid_password"}, 401)
+                expiry = int(time.time()) + 7 * DAY
+                cookie = f"radar={expiry}.{signature(expiry)}; Max-Age={7 * DAY}; Path=/api/radar; Secure; HttpOnly; SameSite=Strict"
+                return self.reply({"ok": True}, cookie=cookie)
+            if not self.authorized():
+                return self.reply({"error": "unauthorized"}, 401)
+            action = body.get("action")
+            if action in ("add", "edit", "catalog"):
+                try:
+                    return self.reply(update_configuration(body), 201 if action == "add" else 200)
+                except SettingsError as error:
+                    return self.reply({"error": error.code}, error.status)
+            if action == "sync":
+                watchlist = configuration()[0]["accounts"]
+                name = body.get("handle")
+                if name is not None and (not isinstance(name, str) or name not in watchlist):
+                    return self.reply({"error": "invalid_profile"}, 400)
+                return self.reply(*sync([name] if name else watchlist))
+            self.reply({"error": "invalid_request"}, 400)
+        except Exception:
+            self.reply({"error": "storage_unavailable"}, 503)
