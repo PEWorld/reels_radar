@@ -2,6 +2,22 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": null,
   "outputDirectory": "public",
-  "functions": { "api/radar.py": { "maxDuration": 180 } },
-  "crons": [{ "path": "/api/radar", "schedule": "0 6 * * *" }]
+  "functions": { "api/radar.py": { "maxDuration": 300 } },
+  "rewrites": [
+    { "source": "/api/scheduled/:profile", "destination": "/api/radar?scheduledProfile=:profile" }
+  ],
+  "schedules": {
+    "refresh-dasha": {
+      "schedule": "0 9,18 * * *",
+      "timezone": "Europe/Moscow",
+      "path": "/api/scheduled/dasha",
+      "requestMethod": "GET"
+    },
+    "refresh-max": {
+      "schedule": "0 11,20 * * *",
+      "timezone": "Europe/Moscow",
+      "path": "/api/scheduled/max",
+      "requestMethod": "GET"
+    }
+  }
 }

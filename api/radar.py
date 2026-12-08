@@ -307,12 +307,12 @@ def feed(profile):
     return dict(profile=PROFILES[profile], accounts=profiles, catalogs=catalogs, reels=reels)
 
 
-def sync(watchlist):
+def sync(watchlist, *, scheduled=False):
     if not watchlist:
         return {"updated": [], "failed": [], "pending": 0}, 200
     lock = PREFIX + ":sync"
     nonce = uuid4().hex
-    if not redis("SET", lock, nonce, "NX", "EX", 200):
+    if not redis("SET", lock, nonce, "NX", "EX", 325 if scheduled else 200):
         return {"error": "sync_in_progress"}, 409
     try:
         try:
@@ -325,7 +325,7 @@ def sync(watchlist):
             return {"error": "instagram_session_failed"}, 502
         snapshots = saved()
         updated, failed = [], []
-        deadline = time.monotonic() + 125
+        deadline = time.monotonic() + (225 if scheduled else 125)
         # Oldest first after a partial refresh.
         queue = sorted(watchlist, key=lambda name: snapshots.get(name, {}).get("updated") or 0)
         for username in queue:
@@ -464,16 +464,20 @@ class handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         try:
-            cron = os.environ.get("CRON_SECRET", "")
+            query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
             authorization = self.headers.get("Authorization", "")
+            if "scheduledProfile" in query:
+                cron = os.environ.get("CRON_SECRET", "")
+                if not cron:
+                    return self.reply({"error": "schedule_unconfigured"}, 503)
+                if not equal(authorization, "Bearer " + cron):
+                    return self.reply({"error": "schedule_unauthorized"}, 401)
+                profiles = query["scheduledProfile"]
+                if len(profiles) != 1 or profiles[0] not in PROFILES:
+                    return self.reply({"error": "invalid_profile"}, 400)
+                return self.reply(*sync(configuration(profiles[0])[0]["accounts"], scheduled=True))
             if authorization.startswith("Bearer "):
-                if cron and equal(authorization, "Bearer " + cron):
-                    watchlist = {}
-                    for profile in PROFILES:
-                        watchlist.update(configuration(profile)[0]["accounts"])
-                    return self.reply(*sync(watchlist))
                 return self.reply({"error": "unauthorized"}, 401)
-            query = parse_qs(urlsplit(self.path).query)
             token = self.session_token()
             profile = self.authorized_profile(token, renew="cover" not in query)
             if not profile:
