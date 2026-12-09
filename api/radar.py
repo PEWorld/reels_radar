@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import hmac
 import json
@@ -22,6 +23,7 @@ STARTER_ACCOUNTS = (
 PREFIX = "reels-radar:v1"
 SETTINGS_KEY = PREFIX + ":settings"
 PROFILES_KEY = PREFIX + ":profiles"
+IG_SESSION_KEY = PREFIX + ":ig-session"
 PROFILES = {"max": "Max", "dasha": "Dasha"}
 COOKIE_ATTRIBUTES = "; Path=/api/radar; Secure; HttpOnly; SameSite=Strict"
 LOGIN_WINDOW = 600
@@ -190,52 +192,206 @@ class InstagramSessionError(Exception):
         self.status = status
 
 
-def instagram_diagnostic(error, account_suffix):
+SESSION_ERROR_RULES = (
+    ("instagram_account_suspended", 502, {"AccountSuspended"}, set()),
+    ("instagram_challenge", 502, {"ChallengeError", "ChallengeRequired", "TwoFactorRequired", "AccountContactPointRequired"}, set()),
+    ("instagram_rate_limited", 429, {"RateLimitError", "ClientThrottledError", "PleaseWaitFewMinutes", "FeedbackRequired"}, {429}),
+    ("instagram_session_rejected", 502, {"LoginRequired", "ClientLoginRequired", "ClientUnauthorizedError", "BadCredentials", "BadPassword"}, {401}),
+    ("instagram_access_denied", 502, {"ClientForbiddenError", "ProxyAddressIsBlocked", "SentryBlock"}, {403}),
+    ("instagram_connection_failed", 502, {"ClientRequestTimeout", "ClientConnectionError", "Timeout", "TimeoutError", "ConnectionError"}, set()),
+)
+
+RELOGIN_CLASSES = {"LoginRequired", "ClientLoginRequired", "ClientUnauthorizedError"}
+
+
+def error_chain(error):
     chain, seen = [], set()
     while error is not None and id(error) not in seen:
         seen.add(id(error))
         chain.append(error)
         error = error.__cause__ or error.__context__
+    return chain
+
+
+def match_session_error(error):
+    chain = error_chain(error)
     classes = {base.__name__ for cause in chain for base in type(cause).__mro__}
     statuses = {getattr(getattr(cause, "response", None), "status_code", None) for cause in chain}
-    rules = (
-        ("instagram_account_suspended", 502, {"AccountSuspended"}, set()),
-        ("instagram_challenge", 502, {"ChallengeError", "TwoFactorRequired", "AccountContactPointRequired"}, set()),
-        ("instagram_rate_limited", 429, {"RateLimitError", "ClientThrottledError", "PleaseWaitFewMinutes", "FeedbackRequired"}, {429}),
-        ("instagram_session_rejected", 502, {"LoginRequired", "ClientLoginRequired", "ClientUnauthorizedError", "BadCredentials"}, {401}),
-        ("instagram_access_denied", 502, {"ClientForbiddenError", "ProxyAddressIsBlocked", "SentryBlock"}, {403}),
-        ("instagram_connection_failed", 502, {"ClientRequestTimeout", "ClientConnectionError", "Timeout", "TimeoutError", "ConnectionError"}, set()),
-    )
-    code, status = next(
-        ((code, status) for code, status, names, http in rules if classes & names or statuses & http),
-        ("instagram_session_failed", 502),
-    )
+    for code, status, names, http in SESSION_ERROR_RULES:
+        if classes & names or statuses & http:
+            return code, status, chain, classes, statuses
+    return None, None, chain, classes, statuses
+
+
+def instagram_diagnostic(error, account_suffix=""):
+    code, status, chain, _, _ = match_session_error(error)
     return InstagramSessionError(
-        code, status,
+        code or "instagram_session_failed",
+        status or 502,
         diagnostic=list(dict.fromkeys(type(cause).__name__ for cause in chain))[:6],
         sessionAccountSuffix=account_suffix,
     )
 
 
-def instagram():
-    raw_cookie = os.environ.get("IG_SESSIONID", "").strip()
-    if not raw_cookie:
-        raise InstagramSessionError("instagram_unconfigured", 503)
-    cookie = unquote(raw_cookie)
+def extract_sessionid(raw_value):
+    value = raw_value.strip().strip('"').strip("'")
+    if "sessionid=" in value:
+        match = re.search(r"sessionid=([^;\s]+)", value)
+        value = match.group(1).strip('"').strip("'") if match else ""
+    cookie = unquote(value)
     match = re.fullmatch(r"([0-9]+):[^;\s]{20,512}", cookie)
     if not match:
         raise InstagramSessionError("instagram_session_format", 503)
-    try:
-        from instagrapi import Client
+    return cookie, match[1][-4:]
 
-        client = Client(request_timeout=7)
-        client.logger = logging.getLogger("radar.instagram")
-        for name in ("radar.instagram", "private_request", "public_request"):
-            logging.getLogger(name).disabled = True
-        client.login_by_sessionid(cookie)
-    except Exception as error:
-        raise instagram_diagnostic(error, match[1][-4:]) from None
+
+def parse_settings_json(raw_value):
+    text = raw_value.strip()
+    if not text:
+        return None
+    for candidate in (text, None):
+        if candidate is None:
+            try:
+                candidate = base64.b64decode(text).decode("utf-8")
+            except Exception:
+                break
+        try:
+            data = json.loads(candidate)
+            if isinstance(data, dict) and data:
+                return data
+        except ValueError:
+            continue
+    raise InstagramSessionError("instagram_session_format", 503)
+
+
+def instagram_config():
+    raw_settings = os.environ.get("IG_SETTINGS_JSON", "").strip()
+    username = os.environ.get("IG_USERNAME", "").strip()
+    password = os.environ.get("IG_PASSWORD", "").strip()
+    totp_secret = os.environ.get("IG_TOTP_SECRET", "").strip().replace(" ", "")
+    raw_cookie = os.environ.get("IG_SESSIONID", "").strip()
+    proxy = os.environ.get("IG_PROXY", "").strip()
+
+    settings = parse_settings_json(raw_settings) if raw_settings else None
+    cookie, cookie_suffix = extract_sessionid(raw_cookie) if raw_cookie else ("", "")
+
+    if not settings and not (username and password) and not cookie:
+        raise InstagramSessionError("instagram_unconfigured", 503)
+
+    suffix = ""
+    if settings:
+        uid = str((settings.get("authorization_data") or {}).get("ds_user_id") or "")
+        suffix = uid[-4:] if uid else ""
+    if not suffix and username:
+        suffix = username[-4:]
+    if not suffix:
+        suffix = cookie_suffix
+
+    fingerprint_material = json.dumps(
+        [raw_settings, username, password, totp_secret, cookie],
+        ensure_ascii=False,
+    )
+    fingerprint = hashlib.sha256(fingerprint_material.encode()).hexdigest()[:16]
+    return {
+        "settings": settings,
+        "username": username,
+        "password": password,
+        "totp_secret": totp_secret,
+        "cookie": cookie,
+        "proxy": proxy,
+        "suffix": suffix,
+        "fingerprint": fingerprint,
+    }
+
+
+def make_instagram_client(proxy="", settings=None):
+    from instagrapi import Client
+
+    # NOTE: In instagrapi, `request_timeout` is a time.sleep() delay before every
+    # private request, NOT an HTTP timeout. Keep it 0 and use delay_range + read_timeout.
+    client = Client(
+        settings=settings or {},
+        proxy=proxy or None,
+        request_timeout=0,
+        delay_range=[0.4, 1.0],
+    )
+    client.read_timeout = 10
+    client.logger = logging.getLogger("radar.instagram")
+    for name in ("radar.instagram", "private_request", "public_request"):
+        logging.getLogger(name).disabled = True
     return client
+
+
+def load_cached_ig_session(fingerprint):
+    try:
+        raw = redis("GET", IG_SESSION_KEY)
+        if not raw:
+            return None
+        cached = json.loads(raw)
+        if isinstance(cached, dict) and cached.get("fingerprint") == fingerprint:
+            settings = cached.get("settings")
+            if isinstance(settings, dict) and settings:
+                return settings
+    except Exception:
+        pass
+    return None
+
+
+def save_cached_ig_session(client, fingerprint):
+    try:
+        payload = json.dumps(
+            {"fingerprint": fingerprint, "settings": client.get_settings()},
+            ensure_ascii=False,
+        )
+        redis("SET", IG_SESSION_KEY, payload, "EX", SESSION_TTL)
+    except Exception:
+        pass
+
+
+def clear_cached_ig_session():
+    try:
+        redis("DEL", IG_SESSION_KEY)
+    except Exception:
+        pass
+
+
+def login_with_credentials(cfg, preserve_device_from=None):
+    preserved = {}
+    if preserve_device_from is not None:
+        old = preserve_device_from.get_settings()
+        for key in ("uuids", "device_settings", "user_agent", "country", "country_code", "locale", "timezone_offset"):
+            if old.get(key) is not None:
+                preserved[key] = old[key]
+    client = make_instagram_client(cfg["proxy"], settings=preserved or None)
+    code = client.totp_generate_code(cfg["totp_secret"]) if cfg["totp_secret"] else ""
+    client.login(cfg["username"], cfg["password"], verification_code=code)
+    save_cached_ig_session(client, cfg["fingerprint"])
+    return client
+
+
+def instagram():
+    cfg = instagram_config()
+    try:
+        cached = load_cached_ig_session(cfg["fingerprint"])
+        if cached:
+            return make_instagram_client(cfg["proxy"], settings=cached), cfg
+
+        if cfg["settings"]:
+            client = make_instagram_client(cfg["proxy"], settings=cfg["settings"])
+            save_cached_ig_session(client, cfg["fingerprint"])
+            return client, cfg
+
+        if cfg["username"] and cfg["password"]:
+            return login_with_credentials(cfg), cfg
+
+        client = make_instagram_client(cfg["proxy"])
+        client.login_by_sessionid(cfg["cookie"])
+        save_cached_ig_session(client, cfg["fingerprint"])
+        return client, cfg
+    except InstagramSessionError:
+        raise
+    except Exception as error:
+        raise instagram_diagnostic(error, cfg["suffix"]) from None
 
 
 def cdn_url(value):
@@ -356,11 +512,12 @@ def sync(watchlist, *, scheduled=False):
         return {"error": "sync_in_progress"}, 409
     try:
         try:
-            client = instagram()
+            client, ig_cfg = instagram()
         except InstagramSessionError as error:
             return error.payload, error.status
         snapshots = saved()
         updated, failed = [], []
+        relogged = False
         deadline = time.monotonic() + (225 if scheduled else 125)
         # Oldest first after a partial refresh.
         queue = sorted(watchlist, key=lambda name: snapshots.get(name, {}).get("updated") or 0)
@@ -370,18 +527,45 @@ def sync(watchlist, *, scheduled=False):
             previous = snapshots.get(username, {})
             try:
                 reels = collect(client, username)
-            except Exception:
-                snapshot = dict(previous, error="profile_unavailable")
-                failed.append(username)
-            else:
-                measured_at = time.time()
-                snapshot = dict(
-                    reels=merge_history(previous.get("reels", []), reels, measured_at),
-                    updated=int(measured_at),
-                )
-                updated.append(username)
+            except Exception as error:
+                code, _, _, classes, statuses = match_session_error(error)
+                if code:
+                    can_relogin = (
+                        not relogged
+                        and bool(ig_cfg["username"] and ig_cfg["password"])
+                        and bool(classes & RELOGIN_CLASSES or 401 in statuses)
+                    )
+                    if can_relogin:
+                        relogged = True
+                        try:
+                            client = login_with_credentials(ig_cfg, preserve_device_from=client)
+                            reels = collect(client, username)
+                        except Exception as retry_error:
+                            clear_cached_ig_session()
+                            diag = instagram_diagnostic(retry_error, ig_cfg["suffix"])
+                            return diag.payload, diag.status
+                    else:
+                        if code == "instagram_session_rejected":
+                            clear_cached_ig_session()
+                        diag = instagram_diagnostic(error, ig_cfg["suffix"])
+                        return diag.payload, diag.status
+                else:
+                    snapshot = dict(previous, error="profile_unavailable")
+                    failed.append(username)
+                    snapshot["checkedAt"] = time.time()
+                    redis("HSET", PREFIX + ":snapshots", username, json.dumps(snapshot, ensure_ascii=False))
+                    continue
+
+            measured_at = time.time()
+            snapshot = dict(
+                reels=merge_history(previous.get("reels", []), reels, measured_at),
+                updated=int(measured_at),
+            )
+            updated.append(username)
             snapshot["checkedAt"] = time.time()
             redis("HSET", PREFIX + ":snapshots", username, json.dumps(snapshot, ensure_ascii=False))
+        if updated:
+            save_cached_ig_session(client, ig_cfg["fingerprint"])
         return dict(updated=updated, failed=failed, pending=len(queue) - len(updated) - len(failed)), 200
     finally:
         redis("EVAL", "if redis.call('GET',KEYS[1])==ARGV[1] then return redis.call('DEL',KEYS[1]) end", 1, lock, nonce)

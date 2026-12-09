@@ -16,7 +16,11 @@
 
 1. Импортируй репозиторий `PEWorld/reels_radar` в Vercel. Оставь корневой каталог проекта и пресет Other. Вывод статических файлов и Python Function заданы в `vercel.json`.
 2. Подключи Upstash Redis к проекту. Функция поддерживает `UPSTASH_REDIS_REST_URL` и `UPSTASH_REDIS_REST_TOKEN`, а также пару `KV_REST_API_URL` и `KV_REST_API_TOKEN`.
-3. В Production Environment Variables задай чувствительные переменные `RADAR_PASSWORD`, `CRON_SECRET` и `IG_SESSIONID`. Первые две должны быть разными длинными случайными строками. `IG_SESSIONID` содержит только значение cookie `sessionid`, в обычном или URL-кодированном виде. Пароль Instagram, 2FA и остальная часть экспорта не нужны.
+3. В Production Environment Variables задай чувствительные переменные `RADAR_PASSWORD`, `CRON_SECRET` (две разные длинные случайные строки) и авторизацию Instagram — один из вариантов:
+   - **Рекомендуемый вариант (`IG_SETTINGS_JSON`)**: выполни локально `python scripts/export_ig_session.py` (с домашнего IP или прокси), чтобы `instagrapi` создал мобильную сессию Android, и вставь полученную строку в `IG_SETTINGS_JSON` (поддерживается как Base64, так и обычный JSON). После первого запуска сессия и отпечаток устройства кэшируются в Redis и переиспользуются.
+   - **Прямой вход (`IG_USERNAME`, `IG_PASSWORD`, опционально `IG_TOTP_SECRET`)**: функция сама войдёт через мобильный API (с автоматической генерацией 2FA-кода по TOTP-секрету) и сохранит сессию в Redis, а при её истечении автоматически перелогинится.
+   - **Опционально `IG_PROXY`**: HTTP/SOCKS5-прокси (`http://user:pass@host:port`). Полезно, если Instagram отклоняет запросы с IP дата-центров Vercel.
+   - **Устаревший fallback (`IG_SESSIONID`)**: работает только с мобильным `sessionid` (браузерный `sessionid` из экспорта cookies Instagram часто отклоняет для мобильного Private API с ошибкой `login_required`).
 4. Переразверни проект. Для первого запуска один раз отправь на `POST /api/radar` JSON с `action: "configure_profiles"` и объектом `passwords` с ключами `max` и `dasha`. Передай `RADAR_PASSWORD` в заголовке `Authorization: Bearer …`. После создания двух профилей повторная настройка через этот запрос закрыта.
 5. Открой радар и войди со своим логином и паролем. У каждого профиля свой список отслеживаемых Instagram-аккаунтов.
 
