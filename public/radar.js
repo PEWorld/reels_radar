@@ -55,7 +55,14 @@ const messages = {
   invalid_color: "Выбери цвет ещё раз.",
   settings_conflict: "Настройки изменились в другой вкладке. Попробуй сохранить ещё раз.",
   instagram_unconfigured: "В Vercel ещё не задана сессия Instagram.",
-  instagram_session_failed: "Instagram не принял сессию или не ответил. Проверь сессию на Vercel.",
+  instagram_session_format: "В IG_SESSIONID должно быть только значение sessionid.",
+  instagram_session_rejected: "Instagram не принял эту сессию. Проверь, что в Vercel сохранён актуальный sessionid.",
+  instagram_account_suspended: "Instagram сообщает, что аккаунт сборщика приостановлен.",
+  instagram_challenge: "Instagram просит подтвердить вход в аккаунт сборщика.",
+  instagram_rate_limited: "Instagram временно ограничил запросы от аккаунта сборщика.",
+  instagram_access_denied: "Instagram отказал в доступе при запросе с Vercel.",
+  instagram_connection_failed: "Vercel не удалось связаться с Instagram. Попробуй позже.",
+  instagram_session_failed: "Сборщик не смог подтвердить сессию. Проверь её в Vercel.",
   sync_in_progress: "Рилсы уже обновляются. Попробуй чуть позже.",
 };
 

@@ -184,17 +184,57 @@ def saved():
     return {key: json.loads(value) for key, value in zip(pairs[::2], pairs[1::2])}
 
 
-def instagram():
-    cookie = os.environ.get("IG_SESSIONID", "").strip()
-    if not re.fullmatch(r"[0-9]+[:%].{20,512}", cookie):
-        raise RuntimeError("instagram_unconfigured")
-    from instagrapi import Client
+class InstagramSessionError(Exception):
+    def __init__(self, code, status, **diagnostic):
+        self.payload = {"error": code, **diagnostic}
+        self.status = status
 
-    client = Client(request_timeout=7)
-    client.logger = logging.getLogger("radar.instagram")
-    for name in ("radar.instagram", "private_request", "public_request"):
-        logging.getLogger(name).disabled = True
-    client.login_by_sessionid(unquote(cookie))
+
+def instagram_diagnostic(error, account_suffix):
+    chain, seen = [], set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        chain.append(error)
+        error = error.__cause__ or error.__context__
+    classes = {base.__name__ for cause in chain for base in type(cause).__mro__}
+    statuses = {getattr(getattr(cause, "response", None), "status_code", None) for cause in chain}
+    rules = (
+        ("instagram_account_suspended", 502, {"AccountSuspended"}, set()),
+        ("instagram_challenge", 502, {"ChallengeError", "TwoFactorRequired", "AccountContactPointRequired"}, set()),
+        ("instagram_rate_limited", 429, {"RateLimitError", "ClientThrottledError", "PleaseWaitFewMinutes", "FeedbackRequired"}, {429}),
+        ("instagram_session_rejected", 502, {"LoginRequired", "ClientLoginRequired", "ClientUnauthorizedError", "BadCredentials"}, {401}),
+        ("instagram_access_denied", 502, {"ClientForbiddenError", "ProxyAddressIsBlocked", "SentryBlock"}, {403}),
+        ("instagram_connection_failed", 502, {"ClientRequestTimeout", "ClientConnectionError", "Timeout", "TimeoutError", "ConnectionError"}, set()),
+    )
+    code, status = next(
+        ((code, status) for code, status, names, http in rules if classes & names or statuses & http),
+        ("instagram_session_failed", 502),
+    )
+    return InstagramSessionError(
+        code, status,
+        diagnostic=list(dict.fromkeys(type(cause).__name__ for cause in chain))[:6],
+        sessionAccountSuffix=account_suffix,
+    )
+
+
+def instagram():
+    raw_cookie = os.environ.get("IG_SESSIONID", "").strip()
+    if not raw_cookie:
+        raise InstagramSessionError("instagram_unconfigured", 503)
+    cookie = unquote(raw_cookie)
+    match = re.fullmatch(r"([0-9]+):[^;\s]{20,512}", cookie)
+    if not match:
+        raise InstagramSessionError("instagram_session_format", 503)
+    try:
+        from instagrapi import Client
+
+        client = Client(request_timeout=7)
+        client.logger = logging.getLogger("radar.instagram")
+        for name in ("radar.instagram", "private_request", "public_request"):
+            logging.getLogger(name).disabled = True
+        client.login_by_sessionid(cookie)
+    except Exception as error:
+        raise instagram_diagnostic(error, match[1][-4:]) from None
     return client
 
 
@@ -317,12 +357,8 @@ def sync(watchlist, *, scheduled=False):
     try:
         try:
             client = instagram()
-        except RuntimeError as error:
-            if str(error) == "instagram_unconfigured":
-                return {"error": "instagram_unconfigured"}, 503
-            return {"error": "instagram_session_failed"}, 502
-        except Exception:
-            return {"error": "instagram_session_failed"}, 502
+        except InstagramSessionError as error:
+            return error.payload, error.status
         snapshots = saved()
         updated, failed = [], []
         deadline = time.monotonic() + (225 if scheduled else 125)
